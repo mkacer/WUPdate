@@ -9,6 +9,9 @@
 #include <optional>
 #include <iostream>
 #include <windows.h>
+#include <condition_variable>
+#include <mutex>
+#include <thread>
 
 #include "error.h"
 #include <chrono>
@@ -42,6 +45,50 @@ static std::string join_kb_articles_local(const std::vector<std::wstring>& kb_ar
 
 namespace
 {
+class search_progress
+{
+public:
+    explicit search_progress(const bool verbose) : started_(std::chrono::steady_clock::now())
+    {
+        if (!verbose)
+        {
+            return;
+        }
+
+        std::cout << "[verbose] Searching the Windows Update catalog; this may take several minutes.\n" << std::flush;
+        worker_ = std::jthread([this](const std::stop_token stop)
+        {
+            std::unique_lock lock(mutex_);
+            while (!condition_.wait_for(lock, std::chrono::seconds(10), [&stop] { return stop.stop_requested(); }))
+            {
+                const auto elapsed = std::chrono::duration_cast<std::chrono::seconds>(
+                    std::chrono::steady_clock::now() - started_).count();
+                lock.unlock();
+                std::cout << "[verbose] Windows Update search is still running (" << elapsed << " seconds elapsed).\n" << std::flush;
+                lock.lock();
+            }
+        });
+    }
+
+    ~search_progress()
+    {
+        worker_.request_stop();
+        condition_.notify_all();
+    }
+
+    std::chrono::milliseconds elapsed() const
+    {
+        return std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - started_);
+    }
+
+private:
+    std::chrono::steady_clock::time_point started_;
+    std::mutex mutex_;
+    std::condition_variable condition_;
+    std::jthread worker_;
+};
+
 class bstr_value
 {
 public:
@@ -128,14 +175,24 @@ ComPtr<IUpdateSearcher> create_searcher(IUpdateSession* session)
     return searcher;
 }
 
-ComPtr<IUpdateCollection> search_collection(const std::wstring_view criteria)
+ComPtr<IUpdateCollection> search_collection(const std::wstring_view criteria, const bool verbose)
 {
     const ComPtr<IUpdateSession> session = create_session();
     const ComPtr<IUpdateSearcher> searcher = create_searcher(session.Get());
 
     bstr_value query(criteria);
     ComPtr<ISearchResult> result;
-    check_hr(searcher->Search(query.get(), result.GetAddressOf()), "IUpdateSearcher::Search");
+    std::chrono::milliseconds search_time{};
+    {
+        search_progress progress(verbose);
+        check_hr(searcher->Search(query.get(), result.GetAddressOf()), "IUpdateSearcher::Search");
+        search_time = progress.elapsed();
+    }
+
+    if (verbose)
+    {
+        std::cout << "[verbose] Windows Update search completed in " << search_time.count() << " ms.\n";
+    }
 
     ComPtr<IUpdateCollection> updates;
     check_hr(result->get_Updates(updates.GetAddressOf()), "ISearchResult::get_Updates");
@@ -175,7 +232,7 @@ std::vector<UpdateInfo> UpdateClient::search_available_updates() const
     if (verbose_) std::cout << "[verbose] Starting search: IsInstalled=0\n";
     const auto t0 = std::chrono::steady_clock::now();
 
-    const ComPtr<IUpdateCollection> updates = search_collection(L"IsInstalled=0");
+    const ComPtr<IUpdateCollection> updates = search_collection(L"IsInstalled=0", verbose_);
 
     LONG count = 0;
     check_hr(updates->get_Count(&count), "IUpdateCollection::get_Count");
@@ -227,7 +284,7 @@ std::vector<UpdateInfo> UpdateClient::search_available_updates() const
 
 std::vector<InstalledUpdateInfo> UpdateClient::list_installed_updates() const
 {
-    const ComPtr<IUpdateCollection> updates = search_collection(L"IsInstalled=1");
+    const ComPtr<IUpdateCollection> updates = search_collection(L"IsInstalled=1", verbose_);
 
     LONG count = 0;
     check_hr(updates->get_Count(&count), "IUpdateCollection::get_Count");
@@ -319,7 +376,16 @@ InstallSummary UpdateClient::install_available_updates() const
 
     bstr_value search_query(L"IsInstalled=0");
     ComPtr<ISearchResult> search_result;
-    check_hr(searcher->Search(search_query.get(), search_result.GetAddressOf()), "IUpdateSearcher::Search");
+    std::chrono::milliseconds search_time{};
+    {
+        search_progress progress(verbose_);
+        check_hr(searcher->Search(search_query.get(), search_result.GetAddressOf()), "IUpdateSearcher::Search");
+        search_time = progress.elapsed();
+    }
+    if (verbose_)
+    {
+        std::cout << "[verbose] Windows Update search completed in " << search_time.count() << " ms.\n";
+    }
 
     ComPtr<IUpdateCollection> available_updates;
     check_hr(search_result->get_Updates(available_updates.GetAddressOf()), "ISearchResult::get_Updates");
@@ -450,7 +516,16 @@ InstallSummary UpdateClient::install_selected_updates(const std::vector<int>& se
 
     bstr_value search_query(L"IsInstalled=0");
     ComPtr<ISearchResult> search_result;
-    check_hr(searcher->Search(search_query.get(), search_result.GetAddressOf()), "IUpdateSearcher::Search");
+    std::chrono::milliseconds search_time{};
+    {
+        search_progress progress(verbose_);
+        check_hr(searcher->Search(search_query.get(), search_result.GetAddressOf()), "IUpdateSearcher::Search");
+        search_time = progress.elapsed();
+    }
+    if (verbose_)
+    {
+        std::cout << "[verbose] Windows Update search completed in " << search_time.count() << " ms.\n";
+    }
 
     ComPtr<IUpdateCollection> available_updates;
     check_hr(search_result->get_Updates(available_updates.GetAddressOf()), "ISearchResult::get_Updates");
@@ -556,6 +631,21 @@ InstallSummary UpdateClient::install_selected_updates(const std::vector<int>& se
 // --- Settings operations ---------------------------------------------------
 
 namespace {
+    const wchar_t* service_state_name(const DWORD state)
+    {
+        switch (state)
+        {
+        case SERVICE_STOPPED: return L"Stopped";
+        case SERVICE_START_PENDING: return L"Start pending";
+        case SERVICE_STOP_PENDING: return L"Stop pending";
+        case SERVICE_RUNNING: return L"Running";
+        case SERVICE_CONTINUE_PENDING: return L"Continue pending";
+        case SERVICE_PAUSE_PENDING: return L"Pause pending";
+        case SERVICE_PAUSED: return L"Paused";
+        default: return nullptr;
+        }
+    }
+
     std::string to_utf8(const std::wstring& w)
     {
         if (w.empty()) return {};
@@ -634,7 +724,14 @@ void UpdateClient::settings_check() const
             SERVICE_STATUS_PROCESS ssp{};
             DWORD needed = 0;
             if (QueryServiceStatusEx(svc, SC_STATUS_PROCESS_INFO, reinterpret_cast<LPBYTE>(&ssp), sizeof(ssp), &needed)) {
-                std::wcout << L"Service wuauserv state: " << ssp.dwCurrentState << L"\n";
+                const wchar_t* state_name = service_state_name(ssp.dwCurrentState);
+                std::wcout << L"Service wuauserv state: ";
+                if (state_name != nullptr) {
+                    std::wcout << state_name;
+                } else {
+                    std::wcout << L"Unknown (" << ssp.dwCurrentState << L")";
+                }
+                std::wcout << L"\n";
             }
             CloseServiceHandle(svc);
         }

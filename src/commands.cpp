@@ -140,13 +140,15 @@ void print_help()
     std::cout << "  WUPdate [--verbose] search\n";
     std::cout << "  WUPdate [--verbose] list\n";
     std::cout << "  WUPdate [--verbose] history\n";
-    std::cout << "  WUPdate [--verbose] install [--all]\n";
+    std::cout << "  WUPdate [--verbose] install [--all] [--skip-policy-check]\n";
     std::cout << "  WUPdate settings check\n";
     std::cout << "  WUPdate settings reset --confirm\n";
     std::cout << "  WUPdate --help\n";
     std::cout << "  WUPdate --version\n";
     std::cout << "Global flags:\n";
-    std::cout << "  --verbose    Show more verbose progress and diagnostics\n";
+    std::cout << "  --verbose              Show more verbose progress and diagnostics\n";
+    std::cout << "Install flags:\n";
+    std::cout << "  --skip-policy-check    Skip checking and prompting to reset policies\n";
 }
 
 int run_search(bool verbose)
@@ -237,11 +239,18 @@ int run_install(bool verbose, const std::span<const std::string_view> args)
     const UpdateClient client(verbose);
 
     bool install_all = false;
+    bool skip_policy_check = false;
+    
     for (std::size_t i = 1; i < args.size(); ++i)
     {
         if (args[i] == "--all")
         {
             install_all = true;
+            continue;
+        }
+        if (args[i] == "--skip-policy-check")
+        {
+            skip_policy_check = true;
             continue;
         }
         if (args[i] == "--interactive" || args[i] == "-i")
@@ -251,6 +260,45 @@ int run_install(bool verbose, const std::span<const std::string_view> args)
 
         std::cerr << std::format("Unknown install option: {}\n", args[i]);
         return 1;
+    }
+
+    // Check policy settings unless skipped
+    if (!skip_policy_check)
+    {
+        std::cout << "Checking Windows Update policy settings...\n";
+        client.settings_check();
+        
+        std::cout << "\nWould you like to reset policy settings? [y/N]: ";
+        std::string response;
+        if (!std::getline(std::cin, response))
+        {
+            std::cerr << "Failed to read input.\n";
+            return 1;
+        }
+        
+        std::string normalized;
+        normalized.reserve(response.size());
+        for (char ch : response)
+        {
+            if (!std::isspace(static_cast<unsigned char>(ch)))
+            {
+                normalized.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(ch))));
+            }
+        }
+        
+        if (normalized == "y" || normalized == "yes")
+        {
+            try
+            {
+                std::cout << "Resetting policy settings...\n";
+                client.settings_reset(true);
+            }
+            catch (const std::exception& ex)
+            {
+                std::cerr << "Failed to reset settings: " << ex.what() << '\n';
+                return 1;
+            }
+        }
     }
 
     if (install_all) {
